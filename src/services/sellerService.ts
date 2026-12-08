@@ -40,6 +40,12 @@ export interface SellerBrandUpdatePayload {
   logo_url?: string | null;
 }
 
+export interface CustomerSignUpPayload {
+  fullName: string;
+  email: string;
+  password: string;
+}
+
 export interface SellerAuthResult {
   requiresEmailConfirmation: boolean;
   email: string;
@@ -50,6 +56,10 @@ export interface SellerAuthResult {
 // In-memory fallback state used ONLY when Supabase env vars are not configured
 let previewProfile: SellerProfile | null = null;
 let previewBrand: SellerBrand | null = null;
+const previewAccounts: Record<
+  string,
+  { password: string; profile: SellerProfile; brand: SellerBrand | null }
+> = {};
 
 async function generateUniqueSlug(brandName: string): Promise<string> {
   const base = generateSlugBase(brandName);
@@ -190,9 +200,97 @@ export async function getCurrentSellerSession(): Promise<{
     return completed;
   }
 
+  let resolvedProfile = (profileRow as SellerProfile | null) ?? null;
+  if (!resolvedProfile) {
+    const fallbackProfile = {
+      id: user.id,
+      role: 'customer' as const,
+      full_name: String(user.user_metadata?.full_name ?? ''),
+      email: user.email ?? '',
+    };
+    const { data: insertedProfile } = await supabase
+      .from('profiles')
+      .upsert(fallbackProfile, { onConflict: 'id', ignoreDuplicates: true })
+      .select('*')
+      .maybeSingle();
+
+    resolvedProfile = (insertedProfile as SellerProfile | null) ?? {
+      ...fallbackProfile,
+      created_at: user.created_at ?? new Date().toISOString(),
+    };
+  }
+
   return {
-    profile: (profileRow as SellerProfile | null) ?? null,
+    profile: resolvedProfile,
     brand: (brandRow as SellerBrand | null) ?? null,
+  };
+}
+
+export async function signUpCustomer(
+  payload: CustomerSignUpPayload
+): Promise<SellerAuthResult> {
+  const cleanEmail = payload.email.trim();
+  const cleanName = payload.fullName.trim();
+
+  if (!isSupabaseConfigured || !supabase) {
+    const now = new Date().toISOString();
+    const userId = `user-${Date.now()}`;
+    previewProfile = {
+      id: userId,
+      role: 'customer',
+      full_name: cleanName,
+      email: cleanEmail,
+      created_at: now,
+    };
+    previewBrand = null;
+    previewAccounts[cleanEmail.toLowerCase()] = {
+      password: payload.password,
+      profile: previewProfile,
+      brand: null,
+    };
+
+    return {
+      requiresEmailConfirmation: false,
+      email: cleanEmail,
+      profile: previewProfile,
+      brand: null,
+    };
+  }
+
+  const { data, error } = await supabase.auth.signUp({
+    email: cleanEmail,
+    password: payload.password,
+    options: {
+      data: {
+        full_name: cleanName,
+        role: 'customer',
+      },
+    },
+  });
+
+  if (error) {
+    throw new Error(error.message || 'Sign up failed.');
+  }
+
+  if (!data.user) {
+    throw new Error('Account creation did not return a user.');
+  }
+
+  if (!data.session) {
+    return {
+      requiresEmailConfirmation: true,
+      email: cleanEmail,
+      profile: null,
+      brand: null,
+    };
+  }
+
+  const sessionData = await getCurrentSellerSession();
+  return {
+    requiresEmailConfirmation: false,
+    email: cleanEmail,
+    profile: sessionData.profile,
+    brand: sessionData.brand,
   };
 }
 
@@ -225,6 +323,12 @@ export async function signUpSeller(
       is_approved: false,
       is_featured: false,
       created_at: now,
+    };
+
+    previewAccounts[payload.email.trim().toLowerCase()] = {
+      password: payload.password,
+      profile: previewProfile,
+      brand: previewBrand,
     };
 
     return {
@@ -294,7 +398,13 @@ export async function signInSeller(
   password: string
 ): Promise<{ profile: SellerProfile | null; brand: SellerBrand | null }> {
   if (!isSupabaseConfigured || !supabase) {
-    if (previewProfile && previewBrand && previewProfile.email === email.trim()) {
+    const matched = previewAccounts[email.trim().toLowerCase()];
+    if (matched && matched.password === password) {
+      previewProfile = matched.profile;
+      previewBrand = matched.brand;
+      return { profile: previewProfile, brand: previewBrand };
+    }
+    if (previewProfile && previewProfile.email.toLowerCase() === email.trim().toLowerCase()) {
       return { profile: previewProfile, brand: previewBrand };
     }
     throw new Error(

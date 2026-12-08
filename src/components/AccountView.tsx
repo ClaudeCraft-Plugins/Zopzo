@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, LogOut, Shield } from 'lucide-react';
+import { ArrowRight, LogOut, Shield, User } from 'lucide-react';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import { Product, SellerBrand, SellerProfile } from '../types';
 import { getCurrentSellerSession, signOutSeller } from '../services/sellerService';
@@ -25,6 +25,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [profile, setProfile] = useState<SellerProfile | null>(null);
   const [brand, setBrand] = useState<SellerBrand | null>(null);
+  const [wantsSellerOnboarding, setWantsSellerOnboarding] = useState<boolean>(false);
 
   const loadSession = async () => {
     setLoadingSession(true);
@@ -51,6 +52,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
       if (event === 'SIGNED_OUT') {
         setProfile(null);
         setBrand(null);
+        setWantsSellerOnboarding(false);
       } else if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
         void loadSession();
       }
@@ -134,8 +136,52 @@ export const AccountView: React.FC<AccountViewProps> = ({
                   await signOutSeller();
                   setProfile(null);
                   setBrand(null);
+                  setWantsSellerOnboarding(false);
                 }}
                 className="min-h-[44px] px-5 py-2.5 border border-[#E5E2DC] text-[13px] font-medium text-[#1A1A1A] hover:border-[#1A1A1A] inline-flex items-center justify-center gap-2"
+              >
+                <LogOut className="w-4 h-4" strokeWidth={1.5} />
+                <span>Sign Out</span>
+              </button>
+            </div>
+          </div>
+        ) : profile?.role === 'customer' && !brand && !wantsSellerOnboarding ? (
+          <div className="max-w-xl mx-auto border border-[#E5E2DC] bg-[#FAF9F6] p-7 sm:p-9 space-y-6">
+            <div>
+              <div className="inline-flex items-center gap-2 text-[12px] uppercase tracking-[0.14em] text-[#5C5852] mb-2">
+                <User className="w-3.5 h-3.5 text-[#1A1A1A]" strokeWidth={1.5} />
+                <span>Member Account</span>
+              </div>
+              <h1 className="font-serif text-3xl text-[#1A1A1A]">
+                {profile.full_name || 'Zopzo Member'}
+              </h1>
+              <p className="text-[13px] text-[#5C5852] mt-1">{profile.email}</p>
+            </div>
+
+            <p className="text-[14px] text-[#5C5852] leading-relaxed">
+              You are signed in to Zopzo. You can browse independent studios, submit
+              direct order requests, or apply to launch your own brand storefront.
+            </p>
+
+            <div className="flex flex-col sm:flex-row gap-3">
+              <button
+                type="button"
+                onClick={() => setWantsSellerOnboarding(true)}
+                className="flex-1 min-h-[44px] px-5 py-2.5 border border-[#1A1A1A] bg-[#FAF9F6] text-[#1A1A1A] text-[13px] font-medium hover:bg-[#F3F0EA] transition-colors inline-flex items-center justify-center gap-2"
+              >
+                <span>Apply to Sell a Brand</span>
+                <ArrowRight className="w-4 h-4" strokeWidth={1.5} />
+              </button>
+
+              <button
+                type="button"
+                onClick={async () => {
+                  await signOutSeller();
+                  setProfile(null);
+                  setBrand(null);
+                  setWantsSellerOnboarding(false);
+                }}
+                className="min-h-[44px] px-5 py-2.5 bg-[#1A1A1A] text-[#FAF9F6] text-[13px] font-medium hover:bg-[#333333] inline-flex items-center justify-center gap-2"
               >
                 <LogOut className="w-4 h-4" strokeWidth={1.5} />
                 <span>Sign Out</span>
@@ -170,6 +216,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
               onSignedOut={() => {
                 setProfile(null);
                 setBrand(null);
+                setWantsSellerOnboarding(false);
               }}
               onPreviewStorefront={onPreviewStorefront}
               onSelectProduct={onSelectProduct}
