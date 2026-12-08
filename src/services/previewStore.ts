@@ -1,4 +1,3 @@
-import { BRANDS as SEED_BRANDS, PRODUCTS as SEED_PRODUCTS } from '../data/mockData.js';
 import {
   Brand,
   OrderConfirmation,
@@ -10,8 +9,8 @@ import {
 } from '../types';
 
 /**
- * In-memory preview fallback store used ONLY when Supabase env vars are not configured.
- * Mirrors atomic server-side stock validation, order creation, and cancellation restoration.
+ * In-memory fallback store used ONLY when Supabase env vars are not configured.
+ * Starts completely empty with zero mock brands or mock products.
  */
 let nextOrderSeq = 1042;
 
@@ -40,40 +39,19 @@ export function setPreviewStockCount(productId: string, stock: number): void {
 }
 
 export function getPreviewCatalogProducts(): Product[] {
-  return (SEED_PRODUCTS as Product[]).map((p) => ({
-    ...p,
-    stockCount: getPreviewStockCount(p.id, p.stockCount),
-  }));
+  return [];
 }
 
 export function getPreviewCatalogBrands(): Brand[] {
-  return SEED_BRANDS as Brand[];
+  return [];
 }
 
 export function ensurePreviewSellerProducts(
   sellerId: string,
-  brandId: string
+  _brandId: string
 ): SellerProductRecord[] {
   if (!previewProductsBySeller[sellerId]) {
-    previewProductsBySeller[sellerId] = (SEED_PRODUCTS as Product[])
-      .filter((p) => p.seller_id === sellerId || p.brandId === brandId)
-      .map((p) => ({
-        id: p.id,
-        brand_id: p.brandId,
-        seller_id: p.seller_id,
-        name: p.name,
-        description: p.description,
-        price: p.price,
-        category: p.category,
-        sizes: [...p.sizes],
-        colors: p.colors.map((c) => c.name),
-        stock_count: getPreviewStockCount(p.id, p.stockCount),
-        images: p.image
-          ? [p.image]
-          : ['/src/assets/images/product_khadi_kurta_1796742623815.jpg'],
-        is_published: true,
-        created_at: p.createdAt,
-      }));
+    previewProductsBySeller[sellerId] = [];
   } else {
     previewProductsBySeller[sellerId] = previewProductsBySeller[sellerId].map(
       (item) => ({
@@ -103,28 +81,35 @@ export function getPreviewSellerOrders(sellerId: string): SellerOrderRecord[] {
   );
 }
 
+function findPreviewSellerProduct(productId: string): SellerProductRecord | undefined {
+  for (const list of Object.values(previewProductsBySeller)) {
+    const match = list.find((p) => p.id === productId);
+    if (match) return match;
+  }
+  return undefined;
+}
+
 export function createPreviewOrderRequest(
   payload: OrderRequestPayload,
   formattedPhone: string,
   cleanPincode: string
 ): OrderConfirmation {
-  const catalogProducts = getPreviewCatalogProducts();
-  const product = catalogProducts.find((p) => p.id === payload.productId);
+  const product = findPreviewSellerProduct(payload.productId);
 
-  if (!product) {
+  if (!product || !product.is_published) {
     throw new Error('This product could not be found.');
   }
-  if (product.stockCount < payload.quantity) {
-    if (product.stockCount <= 0) {
+  const availableStock = getPreviewStockCount(product.id, product.stock_count);
+  if (availableStock < payload.quantity) {
+    if (availableStock <= 0) {
       throw new Error('This piece is currently out of stock.');
     }
     throw new Error(
-      `Only ${product.stockCount} unit(s) left in stock for this piece.`
+      `Only ${availableStock} unit(s) left in stock for this piece.`
     );
   }
 
-  const brand = (SEED_BRANDS as Brand[]).find((b) => b.id === product.brandId);
-  const remainingStock = product.stockCount - payload.quantity;
+  const remainingStock = availableStock - payload.quantity;
   setPreviewStockCount(product.id, remainingStock);
 
   const orderId = `ord-${Date.now()}`;
@@ -137,7 +122,7 @@ export function createPreviewOrderRequest(
     product_id: product.id,
     product_name: product.name,
     product_price: product.price,
-    brand_id: product.brandId,
+    brand_id: product.brand_id,
     seller_id: product.seller_id,
     selected_size: payload.selectedSize,
     selected_color: payload.selectedColor,
@@ -169,12 +154,12 @@ export function createPreviewOrderRequest(
     selected_color: payload.selectedColor,
     quantity: payload.quantity,
     remaining_stock: remainingStock,
-    brand_id: product.brandId,
-    brand_name: brand?.name ?? product.brandName,
-    brand_slug: brand?.slug ?? product.brandSlug,
-    brand_city: brand?.origin ?? 'India',
-    brand_whatsapp: brand?.whatsappNumber ?? brand?.contactPhone ?? '',
-    brand_email: brand?.contactEmail ?? '',
+    brand_id: product.brand_id,
+    brand_name: 'Independent Label',
+    brand_slug: product.brand_id,
+    brand_city: 'India',
+    brand_whatsapp: '',
+    brand_email: '',
     customer_name: orderRecord.customer_name,
     customer_phone: orderRecord.customer_phone,
     customer_email: orderRecord.customer_email,
@@ -195,23 +180,15 @@ export function updatePreviewOrderStatus(
 
   previewOrdersBySeller[sellerId] = list.map((order) => {
     if (order.id === orderId && order.seller_id === sellerId) {
+      const matchedProduct = findPreviewSellerProduct(order.product_id);
+      const currentStock = getPreviewStockCount(
+        order.product_id,
+        matchedProduct?.stock_count ?? 0
+      );
+
       if (order.status !== 'cancelled' && nextStatus === 'cancelled') {
-        const seedProd = (SEED_PRODUCTS as Product[]).find(
-          (p) => p.id === order.product_id
-        );
-        const currentStock = getPreviewStockCount(
-          order.product_id,
-          seedProd?.stockCount ?? 0
-        );
         setPreviewStockCount(order.product_id, currentStock + order.quantity);
       } else if (order.status === 'cancelled' && nextStatus !== 'cancelled') {
-        const seedProd = (SEED_PRODUCTS as Product[]).find(
-          (p) => p.id === order.product_id
-        );
-        const currentStock = getPreviewStockCount(
-          order.product_id,
-          seedProd?.stockCount ?? 0
-        );
         if (currentStock < order.quantity) {
           throw new Error(
             'Insufficient stock to reactivate this cancelled order.'
@@ -254,4 +231,3 @@ export function addPreviewReport(
     createdAt: new Date().toISOString(),
   });
 }
-

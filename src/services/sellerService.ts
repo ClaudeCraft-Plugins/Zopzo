@@ -1,5 +1,4 @@
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import { BRANDS as SEED_BRANDS } from '../data/mockData.js';
 import {
   OrderStatus,
   SellerBrand,
@@ -48,46 +47,15 @@ export interface SellerAuthResult {
   brand: SellerBrand | null;
 }
 
-// In-memory preview fallback state used ONLY when Supabase env vars are not configured
+// In-memory fallback state used ONLY when Supabase env vars are not configured
 let previewProfile: SellerProfile | null = null;
 let previewBrand: SellerBrand | null = null;
-
-function createSeedPreviewSession(email: string): {
-  profile: SellerProfile;
-  brand: SellerBrand;
-} {
-  const seed = SEED_BRANDS[0];
-  const profile: SellerProfile = {
-    id: seed.seller_id,
-    role: 'seller',
-    full_name: 'Ananya Menon',
-    email: email || seed.contactEmail,
-    created_at: new Date().toISOString(),
-  };
-  const brand: SellerBrand = {
-    id: seed.id,
-    seller_id: seed.seller_id,
-    name: seed.name,
-    slug: seed.slug,
-    logo_url: null,
-    description: seed.story,
-    city: seed.origin,
-    instagram_url: seed.instagramUrl,
-    whatsapp_number: '+91 98470 12345',
-    contact_email: seed.contactEmail,
-    is_approved: true,
-    is_featured: true,
-    created_at: new Date().toISOString(),
-  };
-  return { profile, brand };
-}
 
 async function generateUniqueSlug(brandName: string): Promise<string> {
   const base = generateSlugBase(brandName);
 
   if (!isSupabaseConfigured || !supabase) {
-    const taken = SEED_BRANDS.some((b) => b.slug === base);
-    return taken ? `${base}-${Math.floor(100 + Math.random() * 900)}` : base;
+    return base;
   }
 
   const { data: exactMatch } = await supabase
@@ -326,12 +294,12 @@ export async function signInSeller(
   password: string
 ): Promise<{ profile: SellerProfile | null; brand: SellerBrand | null }> {
   if (!isSupabaseConfigured || !supabase) {
-    if (!previewProfile || !previewBrand || previewProfile.email !== email.trim()) {
-      const seeded = createSeedPreviewSession(email.trim());
-      previewProfile = seeded.profile;
-      previewBrand = seeded.brand;
+    if (previewProfile && previewBrand && previewProfile.email === email.trim()) {
+      return { profile: previewProfile, brand: previewBrand };
     }
-    return { profile: previewProfile, brand: previewBrand };
+    throw new Error(
+      'No account found for this email. Please connect Supabase or sign up first.'
+    );
   }
 
   const { data, error } = await supabase.auth.signInWithPassword({
