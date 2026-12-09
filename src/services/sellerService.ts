@@ -1,3 +1,4 @@
+import type { User } from '@supabase/supabase-js';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
   OrderStatus,
@@ -53,13 +54,82 @@ export interface SellerAuthResult {
   brand: SellerBrand | null;
 }
 
-// In-memory fallback state used ONLY when Supabase env vars are not configured
-let previewProfile: SellerProfile | null = null;
-let previewBrand: SellerBrand | null = null;
-const previewAccounts: Record<
-  string,
-  { password: string; profile: SellerProfile; brand: SellerBrand | null }
-> = {};
+// Local fallback persistence used ONLY when Supabase env vars are not configured
+interface StoredLocalAccount {
+  password: string;
+  profile: SellerProfile;
+  brand: SellerBrand | null;
+}
+
+const LOCAL_ACCOUNTS_STORAGE_KEY = 'zopzo_local_accounts_v1';
+const LOCAL_SESSION_STORAGE_KEY = 'zopzo_local_session_email_v1';
+
+let memoryAccounts: Record<string, StoredLocalAccount> = {};
+let memorySessionEmail: string | null = null;
+
+function readLocalAccounts(): Record<string, StoredLocalAccount> {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const raw = window.localStorage.getItem(LOCAL_ACCOUNTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, StoredLocalAccount>;
+        if (parsed && typeof parsed === 'object') {
+          memoryAccounts = parsed;
+          return parsed;
+        }
+      }
+    } catch {
+      // fall back to in-memory mirror
+    }
+  }
+  return memoryAccounts;
+}
+
+function writeLocalAccounts(accounts: Record<string, StoredLocalAccount>): void {
+  memoryAccounts = accounts;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      window.localStorage.setItem(LOCAL_ACCOUNTS_STORAGE_KEY, JSON.stringify(accounts));
+    } catch {
+      // ignore storage quota / private mode error
+    }
+  }
+}
+
+function readLocalSessionEmail(): string | null {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const val = window.localStorage.getItem(LOCAL_SESSION_STORAGE_KEY);
+      memorySessionEmail = val || null;
+      return memorySessionEmail;
+    } catch {
+      return memorySessionEmail;
+    }
+  }
+  return memorySessionEmail;
+}
+
+function writeLocalSessionEmail(emailKey: string | null): void {
+  memorySessionEmail = emailKey;
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      if (emailKey) {
+        window.localStorage.setItem(LOCAL_SESSION_STORAGE_KEY, emailKey);
+      } else {
+        window.localStorage.removeItem(LOCAL_SESSION_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function getActiveLocalAccount(): StoredLocalAccount | null {
+  const emailKey = readLocalSessionEmail();
+  if (!emailKey) return null;
+  const accounts = readLocalAccounts();
+  return accounts[emailKey.toLowerCase()] ?? null;
+}
 
 async function generateUniqueSlug(brandName: string): Promise<string> {
   const base = generateSlugBase(brandName);
@@ -146,28 +216,13 @@ async function createBrandFromDraft(
   };
 }
 
-export async function getCurrentSellerSession(): Promise<{
+async function loadProfileAndBrandForUser(user: User): Promise<{
   profile: SellerProfile | null;
   brand: SellerBrand | null;
 }> {
-  if (!isSupabaseConfigured || !supabase) {
-    return { profile: previewProfile, brand: previewBrand };
-  }
-
-  const {
-    data: { session },
-    error: sessionErr,
-  } = await supabase.auth.getSession();
-
-  if (sessionErr) {
-    throw new Error(sessionErr.message);
-  }
-
-  if (!session?.user) {
+  if (!supabase) {
     return { profile: null, brand: null };
   }
-
-  const user = session.user;
 
   const [{ data: profileRow, error: profileErr }, { data: brandRow, error: brandErr }] =
     await Promise.all([
@@ -226,6 +281,33 @@ export async function getCurrentSellerSession(): Promise<{
   };
 }
 
+export async function getCurrentSellerSession(): Promise<{
+  profile: SellerProfile | null;
+  brand: SellerBrand | null;
+}> {
+  if (!isSupabaseConfigured || !supabase) {
+    const active = getActiveLocalAccount();
+    return active
+      ? { profile: active.profile, brand: active.brand }
+      : { profile: null, brand: null };
+  }
+
+  const {
+    data: { session },
+    error: sessionErr,
+  } = await supabase.auth.getSession();
+
+  if (sessionErr) {
+    throw new Error(sessionErr.message);
+  }
+
+  if (!session?.user) {
+    return { profile: null, brand: null };
+  }
+
+  return loadProfileAndBrandForUser(session.user);
+}
+
 export async function signUpCustomer(
   payload: CustomerSignUpPayload
 ): Promise<SellerAuthResult> {
@@ -233,26 +315,37 @@ export async function signUpCustomer(
   const cleanName = payload.fullName.trim();
 
   if (!isSupabaseConfigured || !supabase) {
+    const emailKey = cleanEmail.toLowerCase();
+    const accounts = readLocalAccounts();
+    if (accounts[emailKey]) {
+      throw new Error(
+        'An account with this email already exists. Please sign in instead.'
+      );
+    }
+
     const now = new Date().toISOString();
-    const userId = `user-${Date.now()}`;
-    previewProfile = {
-      id: userId,
+    const profile: SellerProfile = {
+      id: `user-${Date.now()}`,
       role: 'customer',
       full_name: cleanName,
       email: cleanEmail,
       created_at: now,
     };
-    previewBrand = null;
-    previewAccounts[cleanEmail.toLowerCase()] = {
-      password: payload.password,
-      profile: previewProfile,
-      brand: null,
-    };
+
+    writeLocalAccounts({
+      ...accounts,
+      [emailKey]: {
+        password: payload.password,
+        profile,
+        brand: null,
+      },
+    });
+    writeLocalSessionEmail(emailKey);
 
     return {
       requiresEmailConfirmation: false,
       email: cleanEmail,
-      profile: previewProfile,
+      profile,
       brand: null,
     };
   }
@@ -285,7 +378,7 @@ export async function signUpCustomer(
     };
   }
 
-  const sessionData = await getCurrentSellerSession();
+  const sessionData = await loadProfileAndBrandForUser(data.user);
   return {
     requiresEmailConfirmation: false,
     email: cleanEmail,
@@ -297,19 +390,28 @@ export async function signUpCustomer(
 export async function signUpSeller(
   payload: SellerSignUpPayload
 ): Promise<SellerAuthResult> {
+  const cleanEmail = payload.email.trim();
   const uniqueSlug = await generateUniqueSlug(payload.brandName);
 
   if (!isSupabaseConfigured || !supabase) {
+    const emailKey = cleanEmail.toLowerCase();
+    const accounts = readLocalAccounts();
+    if (accounts[emailKey]) {
+      throw new Error(
+        'An account with this email already exists. Please sign in instead.'
+      );
+    }
+
     const now = new Date().toISOString();
     const simUserId = `seller-${Date.now()}`;
-    previewProfile = {
+    const profile: SellerProfile = {
       id: simUserId,
       role: 'seller',
       full_name: payload.fullName.trim(),
-      email: payload.email.trim(),
+      email: cleanEmail,
       created_at: now,
     };
-    previewBrand = {
+    const brand: SellerBrand = {
       id: `brand-${Date.now()}`,
       seller_id: simUserId,
       name: payload.brandName.trim(),
@@ -319,23 +421,27 @@ export async function signUpSeller(
       city: payload.city.trim(),
       instagram_url: payload.instagramUrl.trim(),
       whatsapp_number: payload.whatsappNumber.trim(),
-      contact_email: payload.email.trim(),
+      contact_email: cleanEmail,
       is_approved: false,
       is_featured: false,
       created_at: now,
     };
 
-    previewAccounts[payload.email.trim().toLowerCase()] = {
-      password: payload.password,
-      profile: previewProfile,
-      brand: previewBrand,
-    };
+    writeLocalAccounts({
+      ...accounts,
+      [emailKey]: {
+        password: payload.password,
+        profile,
+        brand,
+      },
+    });
+    writeLocalSessionEmail(emailKey);
 
     return {
       requiresEmailConfirmation: false,
-      email: payload.email.trim(),
-      profile: previewProfile,
-      brand: previewBrand,
+      email: cleanEmail,
+      profile,
+      brand,
     };
   }
 
@@ -350,7 +456,7 @@ export async function signUpSeller(
   };
 
   const { data, error } = await supabase.auth.signUp({
-    email: payload.email.trim(),
+    email: cleanEmail,
     password: payload.password,
     options: {
       data: {
@@ -373,7 +479,7 @@ export async function signUpSeller(
   if (!data.session) {
     return {
       requiresEmailConfirmation: true,
-      email: payload.email.trim(),
+      email: cleanEmail,
       profile: null,
       brand: null,
     };
@@ -381,13 +487,13 @@ export async function signUpSeller(
 
   const completed = await createBrandFromDraft(
     data.user.id,
-    payload.email.trim(),
+    cleanEmail,
     brandDraft
   );
 
   return {
     requiresEmailConfirmation: false,
-    email: payload.email.trim(),
+    email: cleanEmail,
     profile: completed.profile,
     brand: completed.brand,
   };
@@ -397,23 +503,26 @@ export async function signInSeller(
   email: string,
   password: string
 ): Promise<{ profile: SellerProfile | null; brand: SellerBrand | null }> {
+  const cleanEmail = email.trim();
+
   if (!isSupabaseConfigured || !supabase) {
-    const matched = previewAccounts[email.trim().toLowerCase()];
-    if (matched && matched.password === password) {
-      previewProfile = matched.profile;
-      previewBrand = matched.brand;
-      return { profile: previewProfile, brand: previewBrand };
+    const emailKey = cleanEmail.toLowerCase();
+    const accounts = readLocalAccounts();
+    const matched = accounts[emailKey];
+    if (!matched) {
+      throw new Error(
+        'No account found for this email. Please sign up first.'
+      );
     }
-    if (previewProfile && previewProfile.email.toLowerCase() === email.trim().toLowerCase()) {
-      return { profile: previewProfile, brand: previewBrand };
+    if (matched.password !== password) {
+      throw new Error('Incorrect password. Please try again.');
     }
-    throw new Error(
-      'No account found for this email. Please connect Supabase or sign up first.'
-    );
+    writeLocalSessionEmail(emailKey);
+    return { profile: matched.profile, brand: matched.brand };
   }
 
   const { data, error } = await supabase.auth.signInWithPassword({
-    email: email.trim(),
+    email: cleanEmail,
     password,
   });
 
@@ -425,13 +534,12 @@ export async function signInSeller(
     throw new Error('Sign in failed.');
   }
 
-  return getCurrentSellerSession();
+  return loadProfileAndBrandForUser(data.user);
 }
 
 export async function signOutSeller(): Promise<void> {
   if (!isSupabaseConfigured || !supabase) {
-    previewProfile = null;
-    previewBrand = null;
+    writeLocalSessionEmail(null);
     return;
   }
   const { error } = await supabase.auth.signOut();
@@ -511,14 +619,23 @@ export async function updateSellerBrand(
   updates: SellerBrandUpdatePayload
 ): Promise<SellerBrand> {
   if (!isSupabaseConfigured || !supabase) {
-    if (!previewBrand) {
+    const active = getActiveLocalAccount();
+    if (!active?.brand) {
       throw new Error('No active brand profile found.');
     }
-    previewBrand = {
-      ...previewBrand,
+    const updatedBrand: SellerBrand = {
+      ...active.brand,
       ...updates,
     };
-    return previewBrand;
+    const emailKey = active.profile.email.toLowerCase();
+    const accounts = readLocalAccounts();
+    if (accounts[emailKey]) {
+      writeLocalAccounts({
+        ...accounts,
+        [emailKey]: { ...accounts[emailKey], brand: updatedBrand },
+      });
+    }
+    return updatedBrand;
   }
 
   const payload: Record<string, string | null> = {
@@ -566,16 +683,20 @@ export async function createSellerBrandAfterAuth(
   if (!isSupabaseConfigured || !supabase) {
     const slug = await generateUniqueSlug(draft.brandName);
     const now = new Date().toISOString();
-    previewProfile = {
-      id: userId,
+    const emailKey = email.trim().toLowerCase();
+    const accounts = readLocalAccounts();
+    const existing = accounts[emailKey];
+
+    const profile: SellerProfile = {
+      id: existing?.profile.id ?? userId,
       role: 'seller',
       full_name: draft.fullName,
-      email,
-      created_at: now,
+      email: email.trim(),
+      created_at: existing?.profile.created_at ?? now,
     };
-    previewBrand = {
+    const brand: SellerBrand = {
       id: `brand-${Date.now()}`,
-      seller_id: userId,
+      seller_id: profile.id,
       name: draft.brandName,
       slug,
       logo_url: null,
@@ -583,12 +704,23 @@ export async function createSellerBrandAfterAuth(
       city: draft.city,
       instagram_url: draft.instagramUrl,
       whatsapp_number: draft.whatsappNumber,
-      contact_email: email,
+      contact_email: email.trim(),
       is_approved: false,
       is_featured: false,
       created_at: now,
     };
-    return { profile: previewProfile, brand: previewBrand };
+
+    writeLocalAccounts({
+      ...accounts,
+      [emailKey]: {
+        password: existing?.password ?? '',
+        profile,
+        brand,
+      },
+    });
+    writeLocalSessionEmail(emailKey);
+
+    return { profile, brand };
   }
 
   return createBrandFromDraft(userId, email, draft);
